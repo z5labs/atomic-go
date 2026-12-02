@@ -46,3 +46,50 @@ For an org's management API, build the client and its `auth.Transport` on
 `srv.OrgBase(org)` instead, with the same `auth.ManagementAudience(srv)`
 token. Errors are elided above; every constructor refuses a nil dependency
 rather than fall back to a default.
+
+## Calling atomicd over gRPC
+
+[`rpc/v2`](rpc/v2) is the client for the gRPC contract a local `atomicd`
+serves. It opens no socket and reads no randomness itself: the program's
+`main` passes in a `Dialer` for the Unix-domain socket and the reader request
+IDs come from. A program wires it together like this, and
+[`rpc.ExampleNew`](rpc/v2/example_test.go) runs the same wiring against a fake
+`atomicd` on an in-memory listener:
+
+```go
+// unixDialer is the program's rpc.Dialer, the one place the machine's
+// sockets are named.
+type unixDialer struct{}
+
+func (unixDialer) DialUnix(ctx context.Context, path string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", path)
+}
+
+// The socket path is the program's to know; atomic-go doesn't guess it.
+cc, err := rpc.Dial(unixDialer{}, socketPath) // github.com/z5labs/atomic-go/rpc/v2
+defer cc.Close()
+
+// The Conn negotiates contract revision 2 before the first call, sends the
+// version header, and fills in each mutation's request ID from rand.Reader.
+conn, err := rpc.New(cc, rand.Reader) // crypto/rand
+
+// Every generated client in rpc/v2/atomicpb is built on the Conn.
+daemon := atomicpb.NewDaemonServiceClient(conn)
+resolved, err := daemon.ResolveRepository(ctx, &atomicpb.ResolveRepositoryRequest{Path: workdir})
+
+mutations := atomicpb.NewRepositoryMutationServiceClient(conn)
+_, err = mutations.Record(ctx, &atomicpb.RecordRequest{
+	Repository: resolved.GetRepository(),
+	Message:    "first draft",
+})
+if rpc.CodeOf(err) == atomicpb.ErrorCode_ERROR_CODE_VIEW_STALE {
+	// The view moved: refresh it and try again.
+}
+```
+
+Errors are elided above, except the one the example branches on. Every call
+that fails with a gRPC status fails with an `*rpc.Error` carrying Atomic's
+error code. [RPC client versioning](rpc/README.md) says which `rpc/vN` to
+import and how to move off stubs you generate yourself, and the
+[Atomic RPC API reference](docs/rpc/README.md) describes every method.

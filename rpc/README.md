@@ -102,3 +102,36 @@ One binary can therefore link only one `rpc/vN`. It also cannot link any other
 generated copy of Atomic's protos, such as one a consumer generated for
 itself. A program that needs to speak two revisions has to do so from two
 processes.
+
+## Moving from stubs you generate yourself
+
+Some projects, such as the doc editor proof of concept, generate their own Go
+stubs from Atomic's protos and talk to `atomicd` through them. To move one onto
+`rpc/v2`:
+
+1. **Delete your generated copy in the same change that imports `rpc/v2`.**
+   Both register the proto package `atomic`, so a binary that links both
+   panics at startup; see the limitation above. There is no build in which
+   both can live side by side.
+2. **Switch your imports to
+   [`rpc/v2/atomicpb`](v2/atomicpb).** It holds the same messages and
+   service clients, generated from the libatomic commit named in
+   [`rpc/v2/proto/README.md`](v2/proto/README.md). Build each generated client
+   on an `*rpc.Conn` from `rpc.New`, as the [top-level
+   README](../README.md#calling-atomicd-over-grpc) shows.
+3. **Drop what the `Conn` now does for you:**
+   - your own `x-atomic-contract-version` header and `GetCapabilities`
+     check, because the `Conn` negotiates contract revision 2 before the
+     first call and sends the header on every call that needs it;
+   - your own request IDs, because the `Conn` fills in every mutation's
+     `RequestMeta.request_id` it finds unset on a unary call, and leaves
+     alone one you set;
+   - your own parsing of the `atomic:<CODE>: ` prefix on status messages.
+     Every call that fails with a gRPC status fails with an `*rpc.Error`
+     instead; classify it with `rpc.CodeOf(err)`, or with `errors.As` when
+     you need its message or `ErrorInfo`.
+
+The package documentation of
+[`rpc/v2`](https://pkg.go.dev/github.com/z5labs/atomic-go/rpc/v2) describes each
+of these in full, and the [Atomic RPC API reference](../docs/rpc/README.md)
+describes the contract they implement.
