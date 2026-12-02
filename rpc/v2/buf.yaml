@@ -1,0 +1,5 @@
+# The module buf reads: Atomic's contract, vendored verbatim under proto/. See
+# proto/README.md for where it came from and how to move the pin.
+version: v2
+modules:
+  - path: proto

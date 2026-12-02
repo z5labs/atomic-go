@@ -1,0 +1,22 @@
+# Generates atomicpb from the protos vendored under proto/. Run it through
+# `go generate ./rpc/...` from the repository root; generate.go holds the
+# command. The generators are `tool`s in ../tools.mod, so nothing is installed
+# system-wide and none of them enters atomic-go's own go.mod.
+#
+# atomicpb holds generated files only. generate.go deletes every *.pb.go in it
+# before buf runs, so a file Atomic no longer generates does not linger.
+version: v2
+managed:
+  enabled: true
+  override:
+    # Atomic's .proto files carry no go_package option, so every file is put
+    # into the one Go package here.
+    - file_option: go_package
+      value: github.com/z5labs/atomic-go/rpc/v2/atomicpb
+plugins:
+  - local: ["go", "tool", "-modfile=../tools.mod", "protoc-gen-go"]
+    out: atomicpb
+    opt: module=github.com/z5labs/atomic-go/rpc/v2/atomicpb
+  - local: ["go", "tool", "-modfile=../tools.mod", "protoc-gen-go-grpc"]
+    out: atomicpb
+    opt: module=github.com/z5labs/atomic-go/rpc/v2/atomicpb

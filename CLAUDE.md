@@ -17,10 +17,14 @@ go build ./...
 go vet ./...
 go test -race ./...
 test -z "$(gofmt -l .)"
+./rpc/check-generated.sh
 ```
 
 - Linting is `go vet` plus the `gofmt` check. The `gofmt` check fails when
   `gofmt -l` lists any file; run `gofmt -w .` and check again.
+- `./rpc/check-generated.sh` fails when generated code under `rpc/` is stale.
+  It runs `go generate ./rpc/...` and leaves the regenerated files in place,
+  so commit them and check again.
 - Don't push while a check fails. Don't skip, delete or weaken a test to make a
   check pass; fix the code.
 - CI runs the same list, in `.github/workflows/ci.yaml`, and the backlog loop

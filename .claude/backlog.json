@@ -11,7 +11,8 @@
     "go build ./...",
     "go vet ./...",
     "go test -race ./...",
-    "test -z \"$(gofmt -l .)\""
+    "test -z \"$(gofmt -l .)\"",
+    "./rpc/check-generated.sh"
   ],
   "merge": {
     "label": "auto-merge",

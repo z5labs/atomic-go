@@ -81,7 +81,10 @@ Removing a frozen tree takes its own story.
 ### Which libatomic commit is authoritative
 
 Each `rpc/vN` names its own pin: the libatomic commit its code was generated
-from. That pin is authoritative for that tree.
+from. That pin is authoritative for that tree. It is recorded in
+`rpc/vN/proto/README.md`, beside the protos vendored from that commit, with
+the steps to move it; `go generate ./rpc/...` regenerates every tree's
+`atomicpb` package from its vendored protos.
 
 The [Atomic RPC API reference](../docs/rpc/README.md) under `docs/rpc/` is
 pinned separately and may describe a different libatomic commit. Where the

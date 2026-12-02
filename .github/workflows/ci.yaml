@@ -45,3 +45,8 @@ jobs:
         run: |
           gofmt -l .
           test -z "$(gofmt -l .)"
+
+      # Regenerates every rpc/vN tree and fails on any difference, so stale
+      # generated code cannot merge.
+      - name: generated code
+        run: ./rpc/check-generated.sh
