@@ -30,9 +30,10 @@ const statusDetailsKey = "grpc-status-details-bin"
 // ERROR_CODE_UNSPECIFIED. Use [CodeOf] to branch on it.
 //
 // An Error never holds credentials in text. Error, Message,
-// [RemoteFailure].Message and the message of the status that GRPCStatus
-// returns have the userinfo, query and fragment of every URL in them
-// removed, and the message as received is not kept. Only
+// [RemoteFailure].Message, Info's message and context values, and the
+// message and ErrorInfo detail of the status that GRPCStatus returns have
+// the userinfo, query and fragment of every URL in them removed, and the
+// message as received is not kept. Only
 // [RemoteFailure].URL holds a URL as atomicd sent it.
 type Error struct {
 	// GRPCCode is the gRPC status code.
@@ -59,7 +60,9 @@ type Error struct {
 	// gRPC may have replaced the status message.
 	Message string
 
-	// Info is the status's atomic.ErrorInfo, or nil when it carries none.
+	// Info is the status's atomic.ErrorInfo, or nil when it carries none,
+	// with credentials removed from every URL in its message and its
+	// context values.
 	Info *atomicpb.ErrorInfo
 
 	// Remote is the structured failure of an ERROR_CODE_REMOTE error, or
@@ -67,7 +70,8 @@ type Error struct {
 	Remote *RemoteFailure
 
 	// Trailer is the status's trailing metadata, such as Record's
-	// atomic-record-error entry. It is empty when there is none.
+	// atomic-record-error entry, without grpc-status-details-bin, whose
+	// content is decoded into Info. It is empty when there is none.
 	Trailer metadata.MD
 
 	// status is the status as received, with credentials removed from its
@@ -121,10 +125,13 @@ func (e *Error) displayName() string {
 	return ""
 }
 
-// GRPCStatus returns the status the call failed with: its code is GRPCCode
-// and its details are those received, and its message is the message
-// received with credentials removed from every URL. It lets status.Code and
-// status.FromError read an Error, and anything that wraps one.
+// GRPCStatus returns the status the call failed with: its code is GRPCCode,
+// its message is the message received, and its details are those received,
+// with credentials removed from every URL in the message and in an
+// ErrorInfo detail's message and context values. When the ErrorInfo came
+// bare, the details are that ErrorInfo alone, in place of what gRPC made of
+// it. GRPCStatus lets status.Code and status.FromError read an Error, and
+// anything that wraps one.
 func (e *Error) GRPCStatus() *status.Status {
 	if e.status == nil {
 		return status.New(e.GRPCCode, redactURLs(e.Message))
@@ -149,9 +156,11 @@ func CodeOf(err error) atomicpb.ErrorCode {
 	return atomicpb.ErrorCode_ERROR_CODE_UNSPECIFIED
 }
 
-// decodeError returns err as an *Error when err is itself a gRPC status
-// error, reading the status's details from trailer when it must. Any other
-// error, io.EOF and an *Error included, is returned unchanged.
+// decodeError returns err as an *Error when err is a gRPC status error, or
+// wraps one, reading the status's details from trailer when it must. A
+// wrapped status is decoded from the status itself, and the errors that
+// wrapped it are dropped. Any other error, io.EOF and an error already
+// holding an *Error included, is returned unchanged.
 func decodeError(err error, trailer metadata.MD) error {
 	if err == nil || err == io.EOF {
 		return err
@@ -160,8 +169,8 @@ func decodeError(err error, trailer metadata.MD) error {
 	if errors.As(err, &already) {
 		return err
 	}
-	gs, ok := err.(interface{ GRPCStatus() *status.Status })
-	if !ok {
+	var gs interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &gs) {
 		return err
 	}
 	st := gs.GRPCStatus()
@@ -173,7 +182,10 @@ func decodeError(err error, trailer metadata.MD) error {
 
 // newError decodes st, which arrived with trailer.
 func newError(st *status.Status, trailer metadata.MD) *Error {
-	e := &Error{GRPCCode: st.Code(), Trailer: trailer}
+	e := &Error{GRPCCode: st.Code(), Trailer: trailer.Copy()}
+	// The details are decoded into Info; left here they would carry its
+	// message as atomicd sent it.
+	delete(e.Trailer, statusDetailsKey)
 
 	info, bare := errorInfo(st, trailer)
 	msg := st.Message()
@@ -188,6 +200,7 @@ func newError(st *status.Status, trailer metadata.MD) *Error {
 		e.Code = codeNamed(name)
 	}
 	if info != nil {
+		info = redactInfo(info)
 		e.Info = info
 		e.Code = info.GetCode()
 		if !prefixed {
@@ -200,8 +213,54 @@ func newError(st *status.Status, trailer metadata.MD) *Error {
 
 	p := st.Proto()
 	p.Message = redactURLs(p.GetMessage())
+	details := p.Details
+	if bare {
+		// What gRPC made of a bare ErrorInfo's context is not details.
+		details = nil
+	}
+	p.Details = nil
+	for _, d := range details {
+		if !d.MessageIs((*atomicpb.ErrorInfo)(nil)) {
+			p.Details = append(p.Details, d)
+			continue
+		}
+		// An ErrorInfo detail is replaced by the redacted Info, and one
+		// that did not decode is dropped.
+		if a := infoAny(info); a != nil {
+			p.Details = append(p.Details, a)
+		}
+	}
+	if bare {
+		if a := infoAny(info); a != nil {
+			p.Details = append(p.Details, a)
+		}
+	}
 	e.status = status.FromProto(p)
 	return e
+}
+
+// redactInfo returns a copy of info with credentials removed from every URL
+// in its message and its context values.
+func redactInfo(info *atomicpb.ErrorInfo) *atomicpb.ErrorInfo {
+	info = proto.CloneOf(info)
+	info.Message = redactURLs(info.GetMessage())
+	for k, v := range info.GetContext() {
+		info.Context[k] = redactURLs(v)
+	}
+	return info
+}
+
+// infoAny returns info packed as a status detail, or nil when info is nil
+// or does not marshal.
+func infoAny(info *atomicpb.ErrorInfo) *anypb.Any {
+	if info == nil {
+		return nil
+	}
+	a, err := anypb.New(info)
+	if err != nil {
+		return nil
+	}
+	return a
 }
 
 // errorInfo returns the atomic.ErrorInfo st carries, or nil. bare reports

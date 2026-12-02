@@ -107,8 +107,8 @@ func TestError_shapes(t *testing.T) {
 	const remoteURL = "https://user:secret@host/p?token=x"
 	withInfo, err := status.New(codes.FailedPrecondition, "atomic:NOT_FOUND: the view moved").WithDetails(&atomicpb.ErrorInfo{
 		Code:    atomicpb.ErrorCode_ERROR_CODE_VIEW_STALE,
-		Message: "the view moved",
-		Context: map[string]string{"view": "main"},
+		Message: "the view moved after a pull from " + remoteURL,
+		Context: map[string]string{"view": "main", "remote": remoteURL},
 	})
 	require.NoError(t, err)
 	remoteJSON := `{"stage":"connect","variant":"remote_error","url":"` + remoteURL + `","message":"cannot reach ` + remoteURL + `#frag"}`
@@ -301,7 +301,8 @@ func TestError_shapes(t *testing.T) {
 				require.Equal(t, "NOT_FOUND", e.Name)
 				require.Equal(t, "the view moved", e.Message)
 				require.NotNil(t, e.Info)
-				require.Equal(t, map[string]string{"view": "main"}, e.Info.GetContext())
+				require.Equal(t, "the view moved after a pull from https://host/p", e.Info.GetMessage())
+				require.Equal(t, map[string]string{"view": "main", "remote": "https://host/p"}, e.Info.GetContext())
 
 				details := e.GRPCStatus().Details()
 				require.Len(t, details, 1)
@@ -453,6 +454,17 @@ func TestConn_stream_errors(t *testing.T) {
 		require.True(t, err == errLocal, "Invoke returned %v", err)
 	})
 
+	t.Run("a wrapped status is decoded", func(t *testing.T) {
+		wrapped := fmt.Errorf("interceptor: %w", status.Error(codes.NotFound, "atomic:VIEW: no view main"))
+		conn, err := rpc.New(&failingConn{invokeErr: wrapped}, seededRandom())
+		require.NoError(t, err)
+
+		e := requireError(t, callStatus(t.Context(), conn))
+		require.Equal(t, codes.NotFound, e.GRPCCode)
+		require.Equal(t, atomicpb.ErrorCode_ERROR_CODE_VIEW, e.Code)
+		require.Equal(t, "no view main", e.Message)
+	})
+
 	t.Run("NewStream returns an *Error for a status", func(t *testing.T) {
 		conn, err := rpc.New(&failingConn{newStreamErr: status.Error(codes.Unavailable, "connection refused")}, seededRandom())
 		require.NoError(t, err)
@@ -542,6 +554,19 @@ func grpcFrame(msg []byte) []byte {
 	return append(frame, msg...)
 }
 
+// requireInfoDetail requires e's status to carry e.Info as its only detail,
+// in place of whatever gRPC made of the bare ErrorInfo, and e.Trailer not to
+// carry the raw details.
+func requireInfoDetail(t *testing.T, e *rpc.Error) {
+	t.Helper()
+	details := e.GRPCStatus().Details()
+	require.Len(t, details, 1)
+	info, ok := details[0].(*atomicpb.ErrorInfo)
+	require.True(t, ok, "detail is %T", details[0])
+	require.True(t, proto.Equal(e.Info, info))
+	require.Empty(t, e.Trailer.Get("grpc-status-details-bin"))
+}
+
 func compact(ctx context.Context, conn grpc.ClientConnInterface) error {
 	_, err := atomicpb.NewMaintenanceServiceClient(conn).CompactDatabase(ctx, &atomicpb.CompactDatabaseRequest{})
 	return err
@@ -572,6 +597,7 @@ func TestError_CompactDatabase_bare_ErrorInfo(t *testing.T) {
 		require.Equal(t, "database is busy; retry later", e.Message)
 		require.NotNil(t, e.Info)
 		require.Equal(t, requestID, e.Info.GetRequestId())
+		requireInfoDetail(t, e)
 	})
 
 	t.Run("with a code number that doesn't match the gRPC code", func(t *testing.T) {
@@ -595,5 +621,32 @@ func TestError_CompactDatabase_bare_ErrorInfo(t *testing.T) {
 		require.Equal(t, "PRECONDITION_FAILED", e.Name)
 		require.Equal(t, "compaction needs an idle database", e.Message)
 		require.Equal(t, requestID, e.Info.GetRequestId())
+		requireInfoDetail(t, e)
+	})
+
+	t.Run("with credentials in its message and context", func(t *testing.T) {
+		const url = "https://user:secret@host/p?token=x"
+		conn := serveHTTP2(t, compactFailure{
+			code:    codes.Unavailable,
+			message: "database is busy",
+			info: &atomicpb.ErrorInfo{
+				Code:      atomicpb.ErrorCode_ERROR_CODE_INTERNAL,
+				Message:   "compaction of " + url + " failed",
+				Context:   map[string]string{"remote": url},
+				RequestId: &requestID,
+			},
+		})
+
+		e := requireError(t, compact(t.Context(), conn))
+		require.Equal(t, "compaction of https://host/p failed", e.Message)
+		require.Equal(t, "compaction of https://host/p failed", e.Info.GetMessage())
+		require.Equal(t, map[string]string{"remote": "https://host/p"}, e.Info.GetContext())
+		requireInfoDetail(t, e)
+		texts := []string{e.Error(), e.GRPCStatus().Message(), fmt.Sprint(e.GRPCStatus().Proto())}
+		for _, text := range texts {
+			for _, secret := range []string{"user", "secret", "token"} {
+				require.NotContains(t, text, secret)
+			}
+		}
 	})
 }
