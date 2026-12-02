@@ -100,15 +100,14 @@ sha="$(git -C "$work/atomic" rev-parse HEAD)"
 revision="$("$tool" revision "$work/atomic/libatomic/proto/atomic")"
 say "\`$latest\` is commit \`$sha\`, and its ContractVersion enum tops out at CONTRACT_VERSION_$revision."
 
-# Read only. --paginate prints one JSON array per page; jq reads them in turn.
-gh_list() {
-	gh api --paginate "$1"
-}
-
 propose_issue() {
 	marker="$("$tool" issue-marker --revision "$revision")"
-	existing="$(gh_list "repos/$REPO/issues?state=all&per_page=100" |
-		jq -r --arg marker "$marker" '.[] | select(.pull_request == null) | select((.body // "") | contains($marker)) | .html_url' |
+	# Every GitHub read is a command of its own, never the head of a pipeline:
+	# sh has no pipefail, so a failed read piped into jq would look like "no
+	# such issue" and open a duplicate. --paginate prints one JSON array per
+	# page; jq reads them in turn.
+	gh api --paginate "repos/$REPO/issues?state=all&per_page=100" >"$work/issues.json"
+	existing="$(jq -r --arg marker "$marker" '.[] | select(.pull_request == null) | select((.body // "") | contains($marker)) | .html_url' "$work/issues.json" |
 		head -n 1)"
 	if [ -n "$existing" ]; then
 		say "Contract revision $revision is already asked for in $existing. Nothing to do."
@@ -142,7 +141,8 @@ propose_pull_request() {
 	owner="${REPO%%/*}"
 	pr="$(gh api "repos/$REPO/pulls?state=open&head=$owner:$branch" --jq '.[0].number // empty')"
 	if [ -n "$pr" ]; then
-		proposed="$(gh api "repos/$REPO/contents/$pin_readme?ref=$branch" -H 'Accept: application/vnd.github.raw' | "$tool" pinned)"
+		gh api "repos/$REPO/contents/$pin_readme?ref=$branch" -H 'Accept: application/vnd.github.raw' >"$work/proposed-README.md"
+		proposed="$("$tool" pinned <"$work/proposed-README.md")"
 		if [ "$proposed" = "$latest" ]; then
 			say "Pull request #$pr already proposes \`$latest\`. Nothing to do."
 			return
