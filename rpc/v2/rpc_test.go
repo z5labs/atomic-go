@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"runtime"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	rpc "github.com/z5labs/atomic-go/rpc/v2"
 	"github.com/z5labs/atomic-go/rpc/v2/atomicpb"
@@ -35,12 +37,15 @@ const (
 	getCapabilitiesMethod = atomicpb.DaemonService_GetCapabilities_FullMethodName
 	statusMethod          = atomicpb.RepositoryQueryService_Status_FullMethodName
 	diffMethod            = atomicpb.RepositoryQueryService_Diff_FullMethodName
+	addFilesMethod        = atomicpb.RepositoryMutationService_AddFiles_FullMethodName
 )
 
 // call is one call the fake atomicd received.
 type call struct {
 	method string
 	md     metadata.MD
+	// req is a copy of a unary call's request; nil for a streaming call.
+	req proto.Message
 }
 
 // fakeAtomicd records every call it receives, through its interceptors, and
@@ -58,20 +63,24 @@ type fakeAtomicd struct {
 	n     int
 }
 
-func (f *fakeAtomicd) record(ctx context.Context, method string) {
+func (f *fakeAtomicd) record(ctx context.Context, method string, req proto.Message) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, call{method: method, md: md})
+	f.calls = append(f.calls, call{method: method, md: md, req: req})
 }
 
 func (f *fakeAtomicd) unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	f.record(ctx, info.FullMethod)
+	var msg proto.Message
+	if m, ok := req.(proto.Message); ok {
+		msg = proto.Clone(m)
+	}
+	f.record(ctx, info.FullMethod, msg)
 	return handler(ctx, req)
 }
 
 func (f *fakeAtomicd) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	f.record(ss.Context(), info.FullMethod)
+	f.record(ss.Context(), info.FullMethod, nil)
 	return handler(srv, ss)
 }
 
@@ -137,6 +146,14 @@ func (s queryServer) Diff(_ *atomicpb.DiffRequest, stream grpc.ServerStreamingSe
 	return stream.Send(&atomicpb.DiffChunk{Path: "README.md"})
 }
 
+type mutationServer struct {
+	atomicpb.UnimplementedRepositoryMutationServiceServer
+}
+
+func (mutationServer) AddFiles(context.Context, *atomicpb.AddFilesRequest) (*atomicpb.AddFilesResponse, error) {
+	return &atomicpb.AddFilesResponse{}, nil
+}
+
 // dialer connects every DialUnix to the fake atomicd on h, and records the
 // paths it was asked for.
 type dialer struct {
@@ -175,6 +192,7 @@ func serve(t *testing.T, f *fakeAtomicd) *dialer {
 	)
 	atomicpb.RegisterDaemonServiceServer(srv, daemonServer{f: f})
 	atomicpb.RegisterRepositoryQueryServiceServer(srv, queryServer{f: f})
+	atomicpb.RegisterRepositoryMutationServiceServer(srv, mutationServer{})
 
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
@@ -185,16 +203,43 @@ func serve(t *testing.T, f *fakeAtomicd) *dialer {
 	return &dialer{h: h}
 }
 
+// seededRandom returns a deterministic random source. It is not safe for
+// concurrent use, and the race detector reports concurrent reads from it.
+func seededRandom() io.Reader {
+	return &seededReader{r: rand.NewChaCha8([32]byte{})}
+}
+
+// seededReader reads from a seeded ChaCha8 source. reads is plain Go state,
+// so the race detector sees concurrent reads, which it might not see inside
+// ChaCha8 itself.
+type seededReader struct {
+	r     *rand.ChaCha8
+	reads int
+}
+
+func (s *seededReader) Read(p []byte) (int, error) {
+	s.reads++
+	return s.r.Read(p)
+}
+
 // connect serves f and returns a connection to it from rpc.Dial, closed
-// when the test ends, and a Conn built on that connection.
+// when the test ends, and a Conn built on that connection that reads its
+// request IDs from a seeded random source.
 func connect(t *testing.T, f *fakeAtomicd) (*grpc.ClientConn, *rpc.Conn) {
+	t.Helper()
+	return connectRandom(t, f, seededRandom())
+}
+
+// connectRandom is connect with the Conn reading its request IDs from
+// random.
+func connectRandom(t *testing.T, f *fakeAtomicd, random io.Reader) (*grpc.ClientConn, *rpc.Conn) {
 	t.Helper()
 	d := serve(t, f)
 	cc, err := rpc.Dial(d, socket)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cc.Close()) })
 
-	conn, err := rpc.New(cc)
+	conn, err := rpc.New(cc, random)
 	require.NoError(t, err)
 	return cc, conn
 }
@@ -270,9 +315,31 @@ func TestDial(t *testing.T) {
 }
 
 func TestNew(t *testing.T) {
+	cc, err := rpc.Dial(&dialer{}, socket)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
 	t.Run("refuses a nil connection", func(t *testing.T) {
-		conn, err := rpc.New(nil)
-		require.Error(t, err)
+		conn, err := rpc.New(nil, seededRandom())
+		require.ErrorContains(t, err, "nil connection")
+		require.NotContains(t, err.Error(), "nil random reader")
+		require.Nil(t, conn)
+	})
+
+	t.Run("refuses a nil random reader", func(t *testing.T) {
+		conn, err := rpc.New(cc, nil)
+		require.ErrorContains(t, err, "nil random reader")
+		require.NotContains(t, err.Error(), "nil connection")
+		require.Nil(t, conn)
+	})
+
+	t.Run("names both when both are nil", func(t *testing.T) {
+		conn, err := rpc.New(nil, nil)
+		require.ErrorContains(t, err, "nil connection")
+		require.ErrorContains(t, err, "nil random reader")
+		joined, ok := err.(interface{ Unwrap() []error })
+		require.True(t, ok, "error is not from errors.Join")
+		require.Len(t, joined.Unwrap(), 2)
 		require.Nil(t, conn)
 	})
 }
@@ -497,7 +564,7 @@ func TestConn_does_not_own_the_connection(t *testing.T) {
 	_, err := atomicpb.NewDaemonServiceClient(cc).Health(t.Context(), &atomicpb.HealthRequest{})
 	require.NoError(t, err)
 
-	again, err := rpc.New(cc)
+	again, err := rpc.New(cc, seededRandom())
 	require.NoError(t, err)
 	require.NoError(t, callStatus(t.Context(), again))
 }

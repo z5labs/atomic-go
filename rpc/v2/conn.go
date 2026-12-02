@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"sync"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/z5labs/atomic-go/rpc/v2/atomicpb"
 )
@@ -55,10 +58,24 @@ func (e *ContractMismatchError) Error() string {
 // atomicd to check before dispatching a call. To negotiate afresh, build a
 // new Conn with [New].
 //
-// A Conn is safe for concurrent use. It has no Close and never closes the
-// connection it wraps: whoever dialled that connection closes it.
+// Before every unary call, Conn gives each top-level field of the request
+// whose type is atomic.RequestMeta a request ID, as AIP-4235 describes: an
+// unset field is set to a RequestMeta holding a new ID, and an empty
+// request_id is filled in. A request_id the caller set is never changed,
+// and no other field is touched, observed_at included. The ID is a
+// version-4 UUID read from the reader passed to [New], and it is written
+// into the caller's own request message. Streaming calls are not touched.
+//
+// A Conn is safe for concurrent use, but a request message is not: don't
+// share one between concurrent calls. A Conn has no Close and never closes
+// the connection it wraps: whoever dialled that connection closes it.
 type Conn struct {
 	cc grpc.ClientConnInterface
+
+	// randomMu serialises reads from random, which need not be safe for
+	// concurrent use.
+	randomMu sync.Mutex
+	random   io.Reader
 
 	mu sync.Mutex
 	// caps is the response of the successful negotiation, or nil.
@@ -81,16 +98,31 @@ type negotiation struct {
 }
 
 // New returns a Conn that sends its calls through conn, usually a
-// *grpc.ClientConn from [Dial]. It never closes conn.
-func New(conn grpc.ClientConnInterface) (*Conn, error) {
+// *grpc.ClientConn from [Dial], and reads the randomness for request IDs
+// from random, usually crypto/rand.Reader. Reads from random are
+// serialised, so it need not be safe for concurrent use. New never closes
+// conn.
+func New(conn grpc.ClientConnInterface, random io.Reader) (*Conn, error) {
+	var errs []error
 	if conn == nil {
-		return nil, errors.New("rpc: New: nil connection")
+		errs = append(errs, errors.New("rpc: New: nil connection"))
 	}
-	return &Conn{cc: conn}, nil
+	if random == nil {
+		errs = append(errs, errors.New("rpc: New: nil random reader"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return &Conn{cc: conn, random: random}, nil
 }
 
-// Invoke performs a unary call, negotiating first if it must.
+// Invoke performs a unary call, filling in the request's request IDs and
+// negotiating first if it must. A failure to read a request ID fails the
+// call before anything is sent.
 func (c *Conn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	if err := c.fillRequestIDs(args); err != nil {
+		return err
+	}
 	if !negotiates(method) {
 		if _, err := c.negotiate(ctx); err != nil {
 			return err
@@ -100,7 +132,8 @@ func (c *Conn) Invoke(ctx context.Context, method string, args, reply any, opts 
 	return c.cc.Invoke(ctx, method, args, reply, opts...)
 }
 
-// NewStream begins a streaming call, negotiating first if it must.
+// NewStream begins a streaming call, negotiating first if it must. It
+// fills in no request IDs.
 func (c *Conn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	if !negotiates(method) {
 		if _, err := c.negotiate(ctx); err != nil {
@@ -119,6 +152,73 @@ func (c *Conn) Capabilities(ctx context.Context) (*atomicpb.GetCapabilitiesRespo
 		return nil, err
 	}
 	return proto.CloneOf(caps), nil
+}
+
+// fillRequestIDs gives every top-level atomic.RequestMeta field of args a
+// request ID, unless the field already holds a non-empty one. args that is
+// not a protobuf message is left alone.
+func (c *Conn) fillRequestIDs(args any) error {
+	m, ok := args.(proto.Message)
+	if !ok || m == nil {
+		return nil
+	}
+	msg := m.ProtoReflect()
+	if !msg.IsValid() {
+		return nil
+	}
+	fields := msg.Descriptor().Fields()
+	for i := range fields.Len() {
+		fd := fields.Get(i)
+		requestID := requestIDField(fd)
+		if requestID == nil {
+			continue
+		}
+		if od := fd.ContainingOneof(); od != nil {
+			if set := msg.WhichOneof(od); set != nil && set != fd {
+				// Setting fd would clear the oneof member the
+				// caller chose.
+				continue
+			}
+		}
+		if msg.Has(fd) && msg.Get(fd).Message().Get(requestID).String() != "" {
+			continue
+		}
+		id, err := c.newRequestID()
+		if err != nil {
+			return err
+		}
+		msg.Mutable(fd).Message().Set(requestID, protoreflect.ValueOfString(id))
+	}
+	return nil
+}
+
+// requestIDField returns the request_id field of fd's message when fd is a
+// singular field of type atomic.RequestMeta, and nil otherwise.
+func requestIDField(fd protoreflect.FieldDescriptor) protoreflect.FieldDescriptor {
+	if fd.Kind() != protoreflect.MessageKind || fd.Cardinality() == protoreflect.Repeated {
+		return nil
+	}
+	want := (*atomicpb.RequestMeta)(nil).ProtoReflect().Descriptor()
+	if fd.Message().FullName() != want.FullName() {
+		return nil
+	}
+	requestID := fd.Message().Fields().ByName("request_id")
+	if requestID == nil || requestID.Kind() != protoreflect.StringKind || requestID.Cardinality() == protoreflect.Repeated {
+		return nil
+	}
+	return requestID
+}
+
+// newRequestID returns a version-4 UUID in canonical form, read from
+// c.random.
+func (c *Conn) newRequestID() (string, error) {
+	c.randomMu.Lock()
+	id, err := uuid.NewRandomFromReader(c.random)
+	c.randomMu.Unlock()
+	if err != nil {
+		return "", fmt.Errorf("rpc: generate request ID: %w", err)
+	}
+	return id.String(), nil
 }
 
 // negotiates reports whether method is one of the negotiation pair, which
