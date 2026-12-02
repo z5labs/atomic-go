@@ -13,8 +13,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rpc "github.com/z5labs/atomic-go/rpc/v2"
@@ -147,7 +150,7 @@ func TestConn_request_ID(t *testing.T) {
 		require.Empty(t, f.received())
 		require.Nil(t, req.GetMeta())
 
-		// A short read fails it the same way.
+		// A short read fails the call in the same way.
 		g := &fakeAtomicd{}
 		_, conn = connectRandom(t, g, bytes.NewReader(make([]byte, 15)))
 		err = addFiles(t.Context(), conn, &atomicpb.AddFilesRequest{})
@@ -363,6 +366,72 @@ func TestConn_request_ID_covers_every_generated_request(t *testing.T) {
 			require.True(t, proto.Equal(mt.New().Interface(), cleared), "method %s changed another field", u.method)
 		}
 	}
+}
+
+// twoMetaRequest returns the descriptor of a message, not in the contract,
+// with two top-level RequestMeta fields, first and second.
+func twoMetaRequest(t *testing.T) protoreflect.MessageDescriptor {
+	t.Helper()
+	common := atomicpb.File_atomic_common_common_proto
+	meta := func(name string, number int32) *descriptorpb.FieldDescriptorProto {
+		return &descriptorpb.FieldDescriptorProto{
+			Name:     proto.String(name),
+			Number:   proto.Int32(number),
+			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+			TypeName: proto.String(".atomic.RequestMeta"),
+		}
+	}
+	fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:       proto.String("rpc_test/two_meta.proto"),
+		Package:    proto.String("rpc_test"),
+		Syntax:     proto.String("proto3"),
+		Dependency: []string{common.Path()},
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name:  proto.String("TwoMetaRequest"),
+			Field: []*descriptorpb.FieldDescriptorProto{meta("first", 1), meta("second", 2)},
+		}},
+	}, protoregistry.GlobalFiles)
+	require.NoError(t, err)
+	return fd.Messages().Get(0)
+}
+
+func TestConn_request_ID_with_two_meta_fields(t *testing.T) {
+	md := twoMetaRequest(t)
+	first, second := md.Fields().ByName("first"), md.Fields().ByName("second")
+
+	t.Run("fills each with its own ID", func(t *testing.T) {
+		conn, err := rpc.New(&recordingConn{}, seededRandom())
+		require.NoError(t, err)
+
+		req := dynamicpb.NewMessage(md)
+		require.NoError(t, conn.Invoke(t.Context(), addFilesMethod, req, &atomicpb.AddFilesResponse{}))
+
+		ids := make(map[string]bool)
+		for _, fd := range []protoreflect.FieldDescriptor{first, second} {
+			require.True(t, req.Has(fd), "%s is unset", fd.Name())
+			id := req.Get(fd).Message().Get(fd.Message().Fields().ByName("request_id")).String()
+			require.Regexp(t, uuidV4, id)
+			ids[id] = true
+		}
+		require.Len(t, ids, 2)
+	})
+
+	t.Run("a read that fails on the second leaves the request untouched", func(t *testing.T) {
+		errNoRandomness := errors.New("no randomness")
+		// Enough for one ID, then an error.
+		random := io.MultiReader(bytes.NewReader(make([]byte, 16)), iotest.ErrReader(errNoRandomness))
+		cc := &recordingConn{}
+		conn, err := rpc.New(cc, random)
+		require.NoError(t, err)
+
+		req := dynamicpb.NewMessage(md)
+		err = conn.Invoke(t.Context(), addFilesMethod, req, &atomicpb.AddFilesResponse{})
+		require.ErrorIs(t, err, errNoRandomness)
+		require.False(t, req.Has(first))
+		require.False(t, req.Has(second))
+		require.Empty(t, cc.reqs)
+	})
 }
 
 func TestConn_request_ID_leaves_streaming_calls_alone(t *testing.T) {

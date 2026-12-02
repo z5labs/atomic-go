@@ -156,7 +156,8 @@ func (c *Conn) Capabilities(ctx context.Context) (*atomicpb.GetCapabilitiesRespo
 
 // fillRequestIDs gives every top-level atomic.RequestMeta field of args a
 // request ID, unless the field already holds a non-empty one. args that is
-// not a protobuf message is left alone.
+// not a protobuf message is left alone. Every ID is read before any field is
+// changed, so a failed read leaves args as it was.
 func (c *Conn) fillRequestIDs(args any) error {
 	m, ok := args.(proto.Message)
 	if !ok || m == nil {
@@ -166,6 +167,12 @@ func (c *Conn) fillRequestIDs(args any) error {
 	if !msg.IsValid() {
 		return nil
 	}
+
+	type fill struct {
+		meta, requestID protoreflect.FieldDescriptor
+		id              string
+	}
+	var fills []fill
 	fields := msg.Descriptor().Fields()
 	for i := range fields.Len() {
 		fd := fields.Get(i)
@@ -187,7 +194,10 @@ func (c *Conn) fillRequestIDs(args any) error {
 		if err != nil {
 			return err
 		}
-		msg.Mutable(fd).Message().Set(requestID, protoreflect.ValueOfString(id))
+		fills = append(fills, fill{meta: fd, requestID: requestID, id: id})
+	}
+	for _, f := range fills {
+		msg.Mutable(f.meta).Message().Set(f.requestID, protoreflect.ValueOfString(f.id))
 	}
 	return nil
 }
