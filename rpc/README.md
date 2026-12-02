@@ -1,0 +1,101 @@
+# Atomic RPC clients
+
+`rpc/` holds atomic-go's Go clients for the gRPC contract that `atomicd`
+serves. This page says which package to import for the `atomicd` you run, what
+an update can break, and why atomic-go stays on major version 0. The contract
+itself is described in the [Atomic RPC API reference](../docs/rpc/README.md).
+
+## Two version numbers
+
+Atomic publishes two version numbers:
+
+- **Release tags**, such as `v0.22.1`, version Atomic's software.
+- **The contract revision**, the `ContractVersion` enum in `common.proto`,
+  versions the gRPC contract. It is 2 today; revision 1 is retired and
+  reserved.
+
+Only the contract revision marks wire compatibility. `GetCapabilities`
+negotiates it, every other call carries it in the `x-atomic-contract-version`
+metadata entry, and a mismatch fails hard in both directions; see
+[Version negotiation](../docs/rpc/transport.md#version-negotiation). So
+atomic-go names its RPC packages after the contract revision, not after
+Atomic's release tags.
+
+## The policy
+
+### `rpc/vN` is the client for contract revision N
+
+`rpc/vN` holds the Go client for Atomic contract revision N. It is generated
+from a libatomic commit whose `ContractVersion` enum's highest value is
+`CONTRACT_VERSION_N`.
+
+The first tree is `rpc/v2`. There is no `rpc/v1`, because revision 1 is
+retired upstream.
+
+### One module, the version in the package path
+
+The version is part of the package path inside the one atomic-go module, as
+with [`encoding/json/v2`](https://pkg.go.dev/encoding/json/v2) and
+[`math/rand/v2`](https://pkg.go.dev/math/rand/v2). There are no nested
+modules and no per-package tags: you import
+`github.com/z5labs/atomic-go/rpc/v2` from the same module version as the rest
+of atomic-go.
+
+### A revision's code changes in place
+
+Within a revision, each Atomic release moves `rpc/vN`'s pin to a newer
+libatomic commit, and its generated code changes in place. That includes
+changes that break the Go API: a renamed field, a removed message, a changed
+type. Those breaks come from Atomic, not from design choices made here.
+
+The change that brings one in says so, with Conventional Commits' `!` and a
+`BREAKING CHANGE:` footer naming what Atomic changed and what it breaks in the
+Go API:
+
+```text
+feat(<issue>)!: move rpc/v2's pin to atomic <release>
+
+BREAKING CHANGE: <what Atomic changed in the contract, and which generated
+Go identifiers it renames, removes or retypes>
+```
+
+### atomic-go stays on v0
+
+Because a revision's Go API can break with any Atomic release, atomic-go stays
+on major version 0 while it ships `rpc/vN`. Under semantic versioning a v0
+module may break its API in any release, which is the promise atomic-go can
+actually keep.
+
+Before atomic-go tags v1.0.0, `rpc/` moves to its own module. Import paths
+don't change: `github.com/z5labs/atomic-go/rpc/v2` stays
+`github.com/z5labs/atomic-go/rpc/v2`.
+
+### A new revision adds a tree and freezes the old one
+
+When Atomic publishes revision N+1, a new `rpc/v(N+1)` tree is added beside
+the old one, and `rpc/vN` stops moving at its last pin. It is not updated
+again, because no newer libatomic commit speaks revision N.
+
+Removing a frozen tree takes its own story.
+
+### Which libatomic commit is authoritative
+
+Each `rpc/vN` names its own pin: the libatomic commit its code was generated
+from. That pin is authoritative for that tree.
+
+The [Atomic RPC API reference](../docs/rpc/README.md) under `docs/rpc/` is
+pinned separately and may describe a different libatomic commit. Where the
+two disagree, the tree's pin says what the client speaks, and the reference
+is behind or ahead of it.
+
+## Known limitation: one `rpc/vN` per binary
+
+Every revision of Atomic's contract uses the proto package `atomic`, and
+protobuf-go registers each generated message in a process-wide registry when
+its package initializes, refusing duplicates; see protobuf-go's
+[namespace-conflict FAQ](https://protobuf.dev/reference/go/faq/#namespace-conflict).
+
+One binary can therefore link only one `rpc/vN`. It also cannot link any other
+generated copy of Atomic's protos, such as one a consumer generated for
+itself. A program that needs to speak two revisions has to do so from two
+processes.

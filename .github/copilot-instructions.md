@@ -69,3 +69,13 @@ Go has no inheritance, but struct embedding can be used to imitate it. Don't.
   API.
 - Keep interfaces small, and build larger ones from smaller ones, as
   `io.ReadWriter` is built from `io.Reader` and `io.Writer`.
+
+## Code under `rpc/`
+
+- Generated files (`*.pb.go`) are never edited by hand.
+- They are the one exception to "no package-level state" and "no `init` with
+  side effects", because protobuf-go registers descriptors from `init`.
+  Hand-written code under `rpc/` follows every rule.
+- Test fakes embed the generated `Unimplemented*Server` types, because
+  protoc-gen-go-grpc requires it. That is the one exception to the embedding
+  rule.
