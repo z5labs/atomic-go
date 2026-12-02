@@ -51,8 +51,8 @@ rather than fall back to a default.
 
 [`rpc/v2`](rpc/v2) is the client for the gRPC contract a local `atomicd`
 serves. It opens no socket and reads no randomness itself: the program's
-`main` passes in a `Dialer` for the Unix-domain socket and the reader request
-IDs come from. A program wires it together like this, and
+`main` passes in a `Dialer` for the Unix-domain socket, and an `io.Reader`
+that request IDs are read from. A program wires it together like this, and
 [`rpc.ExampleNew`](rpc/v2/example_test.go) runs the same wiring against a fake
 `atomicd` on an in-memory listener:
 
@@ -68,6 +68,9 @@ func (unixDialer) DialUnix(ctx context.Context, path string) (net.Conn, error) {
 
 // The socket path is the program's to know; atomic-go doesn't guess it.
 cc, err := rpc.Dial(unixDialer{}, socketPath) // github.com/z5labs/atomic-go/rpc/v2
+if err != nil {
+	return err
+}
 defer cc.Close()
 
 // The Conn negotiates contract revision 2 before the first call, sends the
@@ -88,7 +91,8 @@ if rpc.CodeOf(err) == atomicpb.ErrorCode_ERROR_CODE_VIEW_STALE {
 }
 ```
 
-Errors are elided above, except the one the example branches on. Every call
+Errors are elided above, except the dial's, which must be checked before the
+connection is used or closed, and the one the example branches on. Every call
 that fails with a gRPC status fails with an `*rpc.Error` carrying Atomic's
 error code. [RPC client versioning](rpc/README.md) says which `rpc/vN` to
 import and how to move off stubs you generate yourself, and the
