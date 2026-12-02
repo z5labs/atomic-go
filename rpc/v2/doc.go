@@ -50,4 +50,42 @@
 //
 // Deadlines come from the caller's context. Conn sets no timeout and retries
 // nothing, because atomicd has no replay protection.
+//
+// # Errors
+//
+// Every call through a Conn that fails with a gRPC status fails with an
+// [*Error], streams included. It carries the gRPC code and Atomic's
+// atomic.ErrorCode, taken from an atomic.ErrorInfo detail, else from the
+// "atomic:<NAME>: " prefix atomicd puts on most status messages. Branch on
+// the code with [CodeOf]:
+//
+//	if rpc.CodeOf(err) == atomicpb.ErrorCode_ERROR_CODE_VIEW_STALE {
+//		// refresh the view
+//	}
+//
+// status.Code, status.FromError and errors.As still work on an [*Error] and
+// on anything that wraps one. Sync failures carry a [RemoteFailure], whose
+// URL can hold credentials; no text an [*Error] produces holds them.
+//
+// MaintenanceService.CompactDatabase is the one method whose failures carry
+// an ErrorInfo, and it sends it bare in the grpc-status-details-bin trailer,
+// where gRPC expects a google.rpc.Status that wraps its details. grpc-go
+// reads those bytes as a google.rpc.Status anyway, taking ErrorInfo's code
+// number as a gRPC code and its message as the status message. Conn reads
+// the trailer itself, so [Error].Code, [Error].Info and [Error].Message
+// come from the ErrorInfo, except in the last case below. What grpc-go does
+// to the status decides the rest:
+//
+//   - When ErrorInfo's code number equals the gRPC code, as for a busy
+//     database (gRPC UNAVAILABLE, 14, with ERROR_CODE_RESOURCE_EXHAUSTED, 14),
+//     grpc-go keeps the gRPC code but replaces the status message with
+//     ErrorInfo's. Nothing an [*Error] reports is lost.
+//   - Otherwise grpc-go discards the status and reports codes.Internal, with
+//     a message of its own that quotes the original code and message.
+//     [Error].GRPCCode is then codes.Internal, and the gRPC code atomicd sent
+//     is lost: this package doesn't parse grpc-go's message to recover it.
+//   - A bare ErrorInfo with no request_id, whose code number equals the gRPC
+//     code, can't be told from a google.rpc.Status and is read as one, so
+//     [Error].Info is nil and Code comes from the message. atomicd always
+//     echoes the request ID, which Conn always sets.
 package rpc

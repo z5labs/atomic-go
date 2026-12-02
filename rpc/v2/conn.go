@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -65,6 +66,12 @@ func (e *ContractMismatchError) Error() string {
 // and no other field is touched, observed_at included. The ID is a
 // version-4 UUID read from the reader passed to [New], and it is written
 // into the caller's own request message. Streaming calls are not touched.
+//
+// Every call that fails with a gRPC status, unary or streaming, negotiation
+// included, fails with an [*Error]; see [Error] for how it is decoded. On a
+// stream that covers SendMsg, RecvMsg, CloseSend and Header. io.EOF at the
+// end of a stream, and errors that are not statuses, are returned
+// unchanged.
 //
 // A Conn is safe for concurrent use, but a request message is not: don't
 // share one between concurrent calls. A Conn has no Close and never closes
@@ -129,11 +136,14 @@ func (c *Conn) Invoke(ctx context.Context, method string, args, reply any, opts 
 		}
 		ctx = withContractVersion(ctx)
 	}
-	return c.cc.Invoke(ctx, method, args, reply, opts...)
+	var trailer metadata.MD
+	opts = append(slices.Clip(opts), grpc.Trailer(&trailer))
+	return decodeError(c.cc.Invoke(ctx, method, args, reply, opts...), trailer)
 }
 
 // NewStream begins a streaming call, negotiating first if it must. It
-// fills in no request IDs.
+// fills in no request IDs. The stream it returns fails with an [*Error]
+// wherever the stream it wraps fails with a gRPC status.
 func (c *Conn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	if !negotiates(method) {
 		if _, err := c.negotiate(ctx); err != nil {
@@ -141,7 +151,11 @@ func (c *Conn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method stri
 		}
 		ctx = withContractVersion(ctx)
 	}
-	return c.cc.NewStream(ctx, desc, method, opts...)
+	cs, err := c.cc.NewStream(ctx, desc, method, opts...)
+	if err != nil {
+		return nil, decodeError(err, nil)
+	}
+	return &clientStream{cs: cs}, nil
 }
 
 // Capabilities returns a copy of atomicd's response to the negotiation,
@@ -254,7 +268,7 @@ func (c *Conn) negotiate(ctx context.Context) (*atomicpb.GetCapabilitiesResponse
 			select {
 			case <-n.done:
 			case <-ctx.Done():
-				return nil, status.FromContextError(ctx.Err()).Err()
+				return nil, decodeError(status.FromContextError(ctx.Err()).Err(), nil)
 			}
 			if n.abandoned {
 				// The caller that ran it gave up; that is no
@@ -283,9 +297,10 @@ func (c *Conn) negotiate(ctx context.Context) (*atomicpb.GetCapabilitiesResponse
 
 // getCapabilities calls GetCapabilities and checks its protocol_version.
 func (c *Conn) getCapabilities(ctx context.Context) (*atomicpb.GetCapabilitiesResponse, error) {
-	caps, err := atomicpb.NewDaemonServiceClient(c.cc).GetCapabilities(ctx, &atomicpb.GetCapabilitiesRequest{})
+	var trailer metadata.MD
+	caps, err := atomicpb.NewDaemonServiceClient(c.cc).GetCapabilities(ctx, &atomicpb.GetCapabilitiesRequest{}, grpc.Trailer(&trailer))
 	if err != nil {
-		return nil, fmt.Errorf("rpc: negotiate contract revision: %w", err)
+		return nil, fmt.Errorf("rpc: negotiate contract revision: %w", decodeError(err, trailer))
 	}
 	if v := caps.GetProtocolVersion(); v != uint32(contractVersion) {
 		return nil, &ContractMismatchError{Client: uint32(contractVersion), Daemon: v}
