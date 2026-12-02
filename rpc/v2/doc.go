@@ -65,7 +65,11 @@
 //
 // status.Code, status.FromError and errors.As still work on an [*Error] and
 // on anything that wraps one. Sync failures carry a [RemoteFailure], whose
-// URL can hold credentials; no text an [*Error] produces holds them.
+// URL can hold credentials; no text an [*Error] produces holds them. Every
+// URL's userinfo, query and fragment are removed, and a REMOTE error's own
+// URL is removed in any form. In text with no known URL, a userinfo that
+// holds a space, a quote, a backtick or an angle bracket can't be told
+// from the text around it, and is not removed.
 //
 // MaintenanceService.CompactDatabase is the one method whose failures carry
 // an ErrorInfo, and it sends it bare in the grpc-status-details-bin trailer,

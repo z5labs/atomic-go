@@ -3,6 +3,7 @@ package rpc_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -313,10 +314,128 @@ func TestError_shapes(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
+	for _, tc := range append(testCases, remoteCredentialCases()...) {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := serveFailing(t, tc.query, tc.mutation)
 			tc.check(t, tc.call(t.Context(), conn))
+		})
+	}
+}
+
+// remoteCredentialCases are REMOTE errors whose password holds a character
+// that used to defeat redactURLs.
+func remoteCredentialCases() []struct {
+	name     string
+	query    failingQuery
+	mutation failingMutation
+	call     func(context.Context, grpc.ClientConnInterface) error
+	check    func(t *testing.T, err error)
+} {
+	const (
+		user  = "creduser"
+		left  = "halfone"
+		right = "halftwo"
+	)
+	chars := []struct {
+		name string
+		char string
+	}{
+		{"space", " "},
+		{"tab", "\t"},
+		{"double quote", `"`},
+		{"single quote", "'"},
+		{"backtick", "`"},
+		{"less than", "<"},
+		{"greater than", ">"},
+		{"slash", "/"},
+		{"question mark", "?"},
+		{"hash", "#"},
+		{"at sign", "@"},
+	}
+	var cases []struct {
+		name     string
+		query    failingQuery
+		mutation failingMutation
+		call     func(context.Context, grpc.ClientConnInterface) error
+		check    func(t *testing.T, err error)
+	}
+	for _, c := range chars {
+		password := left + c.char + right
+		remoteURL := "https://" + user + ":" + password + "@atomic.storage/w/p"
+		payload, err := json.Marshal(map[string]string{
+			"stage":   "connect",
+			"variant": "remote_error",
+			"url":     remoteURL,
+			"message": "cannot reach " + remoteURL,
+		})
+		if err != nil {
+			panic(err)
+		}
+		msg := "atomic:REMOTE: " + string(payload)
+		name := "REMOTE password with " + c.name
+		url := remoteURL
+		cases = append(cases, struct {
+			name     string
+			query    failingQuery
+			mutation failingMutation
+			call     func(context.Context, grpc.ClientConnInterface) error
+			check    func(t *testing.T, err error)
+		}{
+			name:  name,
+			query: failingQuery{statusErr: status.Error(codes.InvalidArgument, msg)},
+			call:  callStatus,
+			check: func(t *testing.T, err error) {
+				e := requireError(t, err)
+				require.Equal(t, atomicpb.ErrorCode_ERROR_CODE_REMOTE, e.Code)
+				require.NotNil(t, e.Remote)
+				require.Equal(t, url, e.Remote.URL)
+
+				texts := []string{
+					e.Error(),
+					e.Message,
+					e.Remote.Message,
+					e.GRPCStatus().Message(),
+					e.Unwrap().Error(),
+				}
+				if e.Info != nil {
+					texts = append(texts, e.Info.GetMessage())
+					for _, v := range e.Info.GetContext() {
+						texts = append(texts, v)
+					}
+					for _, d := range e.GRPCStatus().Details() {
+						info, ok := d.(*atomicpb.ErrorInfo)
+						if !ok {
+							continue
+						}
+						texts = append(texts, info.GetMessage())
+						for _, v := range info.GetContext() {
+							texts = append(texts, v)
+						}
+					}
+				}
+				for _, text := range texts {
+					for _, secret := range []string{user, left, right} {
+						require.NotContains(t, text, secret)
+					}
+				}
+			},
+		})
+	}
+	return cases
+}
+
+func TestRedactURLs(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"slash in password", "reach https://alice:aa/bb@atomic.storage/w/p now", "reach https://atomic.storage/w/p now"},
+		{"question mark in password", "reach https://alice:aa?bb@atomic.storage/w/p now", "reach https://atomic.storage/w/p now"},
+		{"hash in password", "reach https://alice:aa#bb@atomic.storage/w/p now", "reach https://atomic.storage/w/p now"},
+		{"at sign in password", "reach https://alice:aa@bb@atomic.storage/w/p now", "reach https://atomic.storage/w/p now"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, rpc.RedactURLs(tt.in))
 		})
 	}
 }

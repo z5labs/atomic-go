@@ -33,8 +33,13 @@ const statusDetailsKey = "grpc-status-details-bin"
 // [RemoteFailure].Message, Info's message and context values, and the
 // message and ErrorInfo detail of the status that GRPCStatus returns have
 // the userinfo, query and fragment of every URL in them removed, and the
-// message as received is not kept. Only
-// [RemoteFailure].URL holds a URL as atomicd sent it.
+// message as received is not kept. For an ERROR_CODE_REMOTE error whose
+// JSON carries a url with userinfo, every occurrence of that userinfo and
+// of its password alone is also removed, in both raw and JSON-escaped
+// form. In text with no known URL, a userinfo that holds a space, a quote,
+// a backtick or an angle bracket can't be told from the text around it,
+// and is not removed. Only [RemoteFailure].URL holds a URL as atomicd
+// sent it.
 type Error struct {
 	// GRPCCode is the gRPC status code.
 	GRPCCode codes.Code
@@ -211,8 +216,24 @@ func newError(st *status.Status, trailer metadata.MD) *Error {
 		e.Remote = decodeRemote(text)
 	}
 
+	scrub := redactURLs
+	if e.Remote != nil {
+		url := e.Remote.URL
+		scrub = func(s string) string {
+			return redactURLs(hideUserinfo(s, url))
+		}
+		e.Message = scrub(text)
+		e.Remote.Message = scrub(e.Remote.Message)
+		if e.Info != nil {
+			e.Info.Message = scrub(e.Info.GetMessage())
+			for k, v := range e.Info.GetContext() {
+				e.Info.Context[k] = scrub(v)
+			}
+		}
+	}
+
 	p := st.Proto()
-	p.Message = redactURLs(p.GetMessage())
+	p.Message = scrub(st.Message())
 	details := p.Details
 	if bare {
 		// What gRPC made of a bare ErrorInfo's context is not details.
@@ -226,12 +247,12 @@ func newError(st *status.Status, trailer metadata.MD) *Error {
 		}
 		// An ErrorInfo detail is replaced by the redacted Info, and one
 		// that did not decode is dropped.
-		if a := infoAny(info); a != nil {
+		if a := infoAny(e.Info); a != nil {
 			p.Details = append(p.Details, a)
 		}
 	}
 	if bare {
-		if a := infoAny(info); a != nil {
+		if a := infoAny(e.Info); a != nil {
 			p.Details = append(p.Details, a)
 		}
 	}
@@ -377,7 +398,8 @@ func nameOf(code atomicpb.ErrorCode) string {
 }
 
 // decodeRemote decodes the JSON after an ERROR_CODE_REMOTE prefix, or
-// returns nil when text is not a JSON object of that shape.
+// returns nil when text is not a JSON object of that shape. Message is
+// left as atomicd sent it; [newError] scrubs credentials from it.
 func decodeRemote(text string) *RemoteFailure {
 	var v *struct {
 		Stage   string `json:"stage"`
@@ -392,13 +414,18 @@ func decodeRemote(text string) *RemoteFailure {
 		Stage:   v.Stage,
 		Variant: v.Variant,
 		URL:     v.URL,
-		Message: redactURLs(v.Message),
+		Message: v.Message,
 	}
 }
 
 // redactURLs returns s with the userinfo, query and fragment removed from
 // every URL in it. A URL is a scheme followed by "://", running to the next
-// space, quote or angle bracket.
+// space, quote, backtick or angle bracket. The userinfo is everything
+// between "://" and the URL's last '@', so a password holding '/', '?', '#'
+// or '@' is removed whole; a path or query holding an '@' loses what comes
+// before it. A userinfo that itself holds a space, quote, backtick or angle
+// bracket ends the match before the '@' and is not removed; see
+// [hideUserinfo].
 func redactURLs(s string) string {
 	var b strings.Builder
 	for {
@@ -427,20 +454,58 @@ func redactURLs(s string) string {
 }
 
 // redactURL returns u, whose scheme ends at schemeEnd, without its
-// userinfo, query or fragment.
+// userinfo, query or fragment. The userinfo runs to the last '@' in u.
 func redactURL(u string, schemeEnd int) string {
 	scheme, rest := u[:schemeEnd], u[schemeEnd+len("://"):]
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
 	if i := strings.IndexAny(rest, "?#"); i >= 0 {
 		rest = rest[:i]
 	}
-	authority, path := rest, ""
-	if i := strings.IndexByte(rest, '/'); i >= 0 {
-		authority, path = rest[:i], rest[i:]
+	return scheme + "://" + rest
+}
+
+// hideUserinfo replaces in message every occurrence of rawURL's userinfo,
+// and of its password alone, with "***". Both the raw form and the
+// JSON-escaped form are replaced. It catches what [redactURLs] can't see:
+// a URL whose userinfo holds a space, quote, backtick or angle bracket.
+func hideUserinfo(message, rawURL string) string {
+	i := strings.Index(rawURL, "://")
+	if i < 0 {
+		return message
 	}
-	if i := strings.LastIndexByte(authority, '@'); i >= 0 {
-		authority = authority[i+1:]
+	rest := rawURL[i+len("://"):]
+	at := strings.LastIndexByte(rest, '@')
+	if at <= 0 {
+		return message
 	}
-	return scheme + "://" + authority + path
+	userinfo := rest[:at]
+	message = replaceRawAndJSON(message, userinfo)
+	if _, password, ok := strings.Cut(userinfo, ":"); ok && password != "" {
+		message = replaceRawAndJSON(message, password)
+	}
+	return message
+}
+
+// replaceRawAndJSON replaces every occurrence of raw in s with "***", and
+// also its JSON-escaped form when that differs.
+func replaceRawAndJSON(s, raw string) string {
+	s = strings.ReplaceAll(s, raw, "***")
+	if esc := jsonEscape(raw); esc != raw {
+		s = strings.ReplaceAll(s, esc, "***")
+	}
+	return s
+}
+
+// jsonEscape returns s as it appears inside a JSON string, or s when s
+// does not marshal.
+func jsonEscape(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
+		return s
+	}
+	return string(b[1 : len(b)-1])
 }
 
 // isSchemeByte reports whether c can appear in a URL scheme.
