@@ -1,0 +1,90 @@
+name: Atomic release
+
+# Keeps rpc/v2 up to date with Atomic without anyone watching Atomic's tags.
+# Once a day it compares Atomic's newest stable release with the tag
+# rpc/v2/proto/README.md pins, and when Atomic is ahead it either:
+#
+#   - opens a pull request that moves rpc/v2's pin to the release and
+#     regenerates it, or updates the one it already has open, when the
+#     release's ContractVersion enum still tops out at CONTRACT_VERSION_2; or
+#   - opens an issue asking for rpc/v<N>, once per revision, when the release
+#     speaks a newer contract revision. The issue gets no labels, so a person
+#     triages it before the backlog loop can pick any of it up.
+#
+# rpc/propose-update.sh does the work; its header says how.
+#
+# Run it by hand from the Actions tab with `dry_run` ticked to see what it
+# would do. A dry run regenerates and diffs as usual, then writes the title
+# and body it would have used to the run's summary, and pushes, opens and
+# comments on nothing.
+on:
+  schedule:
+    - cron: "37 6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what would be done, without pushing, opening or commenting on anything
+        type: boolean
+        default: false
+
+# The workflow's own GITHUB_TOKEN only reads. Every write goes through the App
+# token minted below.
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+# Two runs at once could both find no pull request, or no issue, and both
+# open one.
+concurrency:
+  group: atomic-release
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    name: propose an rpc/v2 update
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # Not GITHUB_TOKEN. GitHub starts no workflow runs for a push or a pull
+      # request made with GITHUB_TOKEN, so a pull request opened with it would
+      # never run CI or CodeQL, and could never satisfy branch protection.
+      #
+      # This uses the backlog loop's merge App, whose secrets
+      # `backlog:setup-backlog` already checks for. The token is cut down to
+      # the three permissions the script uses: Contents to push the branch,
+      # Pull requests to open or update the pull request, Issues to open the
+      # revision issue.
+      #
+      # A dry run writes nothing, so it does not mint one and reads with
+      # GITHUB_TOKEN instead.
+      - name: Mint a GitHub App installation token
+        id: app-token
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.BACKLOG_APP_ID }}
+          private-key: ${{ secrets.BACKLOG_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      # Values reach the script through the environment, never through `${{ }}`
+      # inside `run:`, so nothing here is interpreted by the shell.
+      - name: Propose the update
+        env:
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ inputs.dry_run && secrets.GITHUB_TOKEN || steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./rpc/propose-update.sh

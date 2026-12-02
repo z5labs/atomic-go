@@ -59,6 +59,14 @@ BREAKING CHANGE: <what Atomic changed in the contract, and which generated
 Go identifiers it renames, removes or retypes>
 ```
 
+Nobody has to watch Atomic's tags for this.
+[`.github/workflows/atomic-release.yaml`](../.github/workflows/atomic-release.yaml)
+checks once a day, and when Atomic releases it opens a pull request that moves
+`rpc/v2`'s pin and regenerates it. The pull request lists the Go API changes
+`apidiff` found, and its title carries `!` and its body a `BREAKING CHANGE:`
+footer when one of them is incompatible. A release that speaks a newer
+revision gets an issue asking for the new tree instead.
+
 ### atomic-go stays on v0
 
 Because a revision's Go API can break with any Atomic release, atomic-go stays
