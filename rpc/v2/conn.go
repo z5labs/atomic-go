@@ -48,6 +48,13 @@ func (e *ContractMismatchError) Error() string {
 // the next call negotiates again. Every call other than Health and
 // GetCapabilities carries exactly one [ContractVersionKey] metadata entry.
 //
+// The negotiation belongs to the Conn, not to a transport: Conn sees calls,
+// not the connections gRPC makes beneath them, so it doesn't negotiate again
+// when gRPC reconnects. A daemon restarted behind the same socket with
+// another revision is left to the header, which the contract requires
+// atomicd to check before dispatching a call. To negotiate afresh, build a
+// new Conn with [New].
+//
 // A Conn is safe for concurrent use. It has no Close and never closes the
 // connection it wraps: whoever dialled that connection closes it.
 type Conn struct {
