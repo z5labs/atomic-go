@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
-	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"testing"
@@ -501,8 +501,31 @@ func TestConcurrentDecode(t *testing.T) {
 	}
 }
 
+// goroutines returns the stack of every live goroutine, keyed by its ID.
+func goroutines(t *testing.T) map[string]string {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, pprof.Lookup("goroutine").WriteTo(&buf, 2))
+	stacks := make(map[string]string)
+	for _, block := range strings.Split(buf.String(), "\n\n") {
+		rest, ok := strings.CutPrefix(block, "goroutine ")
+		if !ok {
+			continue
+		}
+		id, _, _ := strings.Cut(rest, " ")
+		stacks[id] = block
+	}
+	return stacks
+}
+
+// TestNoGoroutines compares which goroutines are alive, not how many. A
+// goroutine an earlier test started can still be exiting when this one
+// begins, so a count taken before and after can drop for reasons that have
+// nothing to do with the codec. Goroutine IDs are never reused, so any ID
+// alive afterwards that was not alive before is a goroutine the codec left
+// running.
 func TestNoGoroutines(t *testing.T) {
-	before := runtime.NumGoroutine()
+	before := goroutines(t)
 
 	c := syncproto.NewCodec()
 	body, err := c.EncodePack(bigPack())
@@ -516,5 +539,11 @@ func TestNoGoroutines(t *testing.T) {
 	_, err = c.DecodeWants(bytes.NewReader(wbody))
 	require.NoError(t, err)
 
-	require.Equal(t, before, runtime.NumGoroutine())
+	var started []string
+	for id, stack := range goroutines(t) {
+		if _, ok := before[id]; !ok {
+			started = append(started, stack)
+		}
+	}
+	require.Empty(t, started)
 }
